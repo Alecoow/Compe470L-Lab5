@@ -1,128 +1,103 @@
-`timescale 1ns / 1ps
+module uart_rx #(parameter CLOCKS_PER_BIT = 10417)
+(
+ input wire clk,
+ input wire rx_serial,
+ output wire data_valid,
+ output wire [7:0] received_byte
+);
 
-module uart_rx 
-  #(parameter CLKS_PER_BIT = 1000) // 9.6 MHz / 9600 Baud = 1000
-  (
-   input        i_Clock,
-   input        i_Rx_Serial,
-   output       o_Rx_DV,
-   output[7:0] o_Rx_Byte
-   );
-    
-  parameter s_IDLE         = 3'b000;
-  parameter s_RX_START_BIT = 3'b001;
-  parameter s_RX_DATA_BITS = 3'b010;
-  parameter s_RX_STOP_BIT  = 3'b011;
-  parameter s_CLEANUP      = 3'b100;
-   
-  // Double-register the incoming data to prevent metastability
-  reg           r_Rx_Data_R = 1'b1;
-  reg           r_Rx_Data   = 1'b1;
-   
-  reg [2:0]     r_SM_Main     = 0;
-  reg [15:0]    r_Clock_Count = 0;
-  reg [2:0]     r_Bit_Index   = 0; // 8 bits total
-  reg [7:0]     r_Rx_Byte     = 0;
-  reg           r_Rx_DV       = 0;
-   
-  always @(posedge i_Clock)
-    begin
-      r_Rx_Data_R <= i_Rx_Serial;
-      r_Rx_Data   <= r_Rx_Data_R;
-    end
-   
-  always @(posedge i_Clock)
-    begin
-      case (r_SM_Main)
-        s_IDLE :
-          begin
-            r_Rx_DV       <= 1'b0;
-            r_Clock_Count <= 0;
-            r_Bit_Index   <= 0;
-             
-            if (r_Rx_Data == 1'b0)          // Start bit detected
-              r_SM_Main <= s_RX_START_BIT;
-            else
-              r_SM_Main <= s_IDLE;
-          end
-         
-        s_RX_START_BIT :
-          begin
-            // Wait to the middle of the start bit to sample
-            if (r_Clock_Count == (CLKS_PER_BIT-1)/2)
-              begin
-                if (r_Rx_Data == 1'b0) // Verify it's still low
-                  begin
-                    r_Clock_Count <= 0;  // Reset counter
-                    r_SM_Main     <= s_RX_DATA_BITS;
-                  end
-                else
-                  r_SM_Main <= s_IDLE;
-              end
-            else
-              begin
-                r_Clock_Count <= r_Clock_Count + 1;
-                r_SM_Main     <= s_RX_START_BIT;
-              end
-          end
-         
-        s_RX_DATA_BITS :
-          begin
-            // Wait CLKS_PER_BIT-1 clock cycles to sample serial data
-            if (r_Clock_Count < CLKS_PER_BIT-1)
-              begin
-                r_Clock_Count <= r_Clock_Count + 1;
-                r_SM_Main     <= s_RX_DATA_BITS;
-              end
-            else
-              begin
-                r_Clock_Count          <= 0;
-                r_Rx_Byte[r_Bit_Index] <= r_Rx_Data;
-                 
-                // Check if we have received all 8 bits
-                if (r_Bit_Index < 7)
-                  begin
-                    r_Bit_Index <= r_Bit_Index + 1;
-                    r_SM_Main   <= s_RX_DATA_BITS;
-                  end
-                else
-                  begin
-                    r_Bit_Index <= 0;
-                    r_SM_Main   <= s_RX_STOP_BIT;
-                  end
-              end
-          end
-         
-        s_RX_STOP_BIT :
-          begin
-            // Wait CLKS_PER_BIT-1 clock cycles for Stop bit to finish
-            if (r_Clock_Count < CLKS_PER_BIT-1)
-              begin
-                r_Clock_Count <= r_Clock_Count + 1;
-                r_SM_Main     <= s_RX_STOP_BIT;
-              end
-            else
-              begin
-                r_Rx_DV       <= 1'b1;
-                r_Clock_Count <= 0;
-                r_SM_Main     <= s_CLEANUP;
-              end
-          end
-         
-        s_CLEANUP :
-          begin
-            // Pulse the Data Valid (DV) signal for exactly 1 clock cycle
-            r_SM_Main <= s_IDLE;
-            r_Rx_DV   <= 1'b0;
-          end
-         
-        default :
-          r_SM_Main <= s_IDLE;
-         
-      endcase
-    end   
-   
-  assign o_Rx_DV   = r_Rx_DV;
-  assign o_Rx_Byte = r_Rx_Byte;
-   
+localparam IDLE = 3'b000,
+ START = 3'b001,
+ DATA = 3'b010,
+ STOP = 3'b011,
+ STAY = 3'b100;
+
+reg sync_temp_bit = 1'b1;
+reg sampled_bit = 1'b1;
+
+reg rx_data_valid = 0;
+reg [14:0] clock_counter = 0;
+reg [2:0] bit_index = 0;
+reg [7:0] rx_byte = 0;
+reg [2:0] current_state = IDLE;
+
+always @(posedge clk) begin
+ sync_temp_bit <= rx_serial;
+ sampled_bit <= sync_temp_bit;
+end
+
+always @(posedge clk) begin
+ case (current_state)
+
+ IDLE: begin
+ rx_data_valid <= 1'b0;
+ clock_counter <= 0;
+ bit_index <= 0;
+
+ if (sampled_bit == 1'b0)
+ current_state <= START;
+ else
+ current_state <= IDLE;
+ end
+
+ START: begin
+ if (clock_counter == (CLOCKS_PER_BIT - 1)/2) begin
+ if (sampled_bit == 1'b0) begin
+ clock_counter <= 0;
+ current_state <= DATA;
+ end
+ else
+ current_state <= IDLE;
+ end
+ else begin
+ clock_counter <= clock_counter + 1;
+ current_state <= START;
+ end
+ end
+
+ DATA: begin
+ if (clock_counter < CLOCKS_PER_BIT - 1) begin
+ clock_counter <= clock_counter + 1;
+ current_state <= DATA;
+ end
+ else begin
+ clock_counter <= 0;
+ rx_byte[bit_index] <= sampled_bit;
+
+ if (bit_index < 7) begin
+ bit_index <= bit_index + 1;
+ current_state <= DATA;
+ end
+ else begin
+ bit_index <= 0;
+ current_state <= STOP;
+ end
+ end
+ end
+
+ STOP: begin
+ if (clock_counter < CLOCKS_PER_BIT - 1) begin
+ clock_counter <= clock_counter + 1;
+ current_state <= STOP;
+ end
+ else begin
+ rx_data_valid <= 1'b1;
+ clock_counter <= 0;
+ current_state <= STAY;
+ end
+ end
+
+ STAY: begin
+ current_state <= IDLE;
+ rx_data_valid <= 1'b0;
+ end
+
+ default: current_state <= IDLE;
+
+ endcase
+end
+
+assign data_valid = rx_data_valid;
+assign received_byte = rx_byte;
+
 endmodule
